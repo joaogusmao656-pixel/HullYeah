@@ -1056,13 +1056,16 @@ struct CollapseCandidate {
 
 impl PartialEq for CollapseCandidate {
     fn eq(&self, other: &Self) -> bool {
-        self.cost == other.cost
+        self.cmp(other) == Ordering::Equal
     }
 }
 impl Eq for CollapseCandidate {}
 impl Ord for CollapseCandidate {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.cost.partial_cmp(&self.cost).unwrap_or(Ordering::Equal)
+        // HashMap iteration seeds the heap in arbitrary order. Break equal
+        // costs (common on planar faces) by the canonical edge endpoints.
+        other.cost.total_cmp(&self.cost)
+            .then_with(|| (other.u, other.v).cmp(&(self.u, self.v)))
     }
 }
 impl PartialOrd for CollapseCandidate {
@@ -1136,19 +1139,22 @@ pub fn decimate_qem(mesh: &mut Mesh, target_tris: usize) {
 
     // Add strong perpendicular preservation planes along boundary edges
     let mut is_boundary_vert = vec![false; nv];
-    for (&(u, v), &cnt) in &edge_cnt {
-        if cnt == 1 {
-            is_boundary_vert[u] = true;
-            is_boundary_vert[v] = true;
-            let e = (verts[v] - verts[u]).norm();
-            // Pick arbitrary perpendicular plane weighted 25x
-            let up = if e.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
-            let n = e.cross(up).norm();
-            let d = -n.dot(verts[u]);
-            let q = SymMat4::from_plane(n.x, n.y, n.z, d).scale(25.0);
-            quadrics[u] = quadrics[u].add(&q);
-            quadrics[v] = quadrics[v].add(&q);
-        }
+    // At boundary vertices even the order of floating-point sums matters.
+    let mut boundary: Vec<_> = edge_cnt.iter()
+        .filter_map(|(&edge, &count)| (count == 1).then_some(edge))
+        .collect();
+    boundary.sort_unstable();
+    for (u, v) in boundary {
+        is_boundary_vert[u] = true;
+        is_boundary_vert[v] = true;
+        let e = (verts[v] - verts[u]).norm();
+        // Pick arbitrary perpendicular plane weighted 25x
+        let up = if e.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+        let n = e.cross(up).norm();
+        let d = -n.dot(verts[u]);
+        let q = SymMat4::from_plane(n.x, n.y, n.z, d).scale(25.0);
+        quadrics[u] = quadrics[u].add(&q);
+        quadrics[v] = quadrics[v].add(&q);
     }
 
     let diag = mesh.aabb().size().len().max(1e-5);
@@ -1406,6 +1412,39 @@ mod winding_tests {
         for t in mesh.tris {
             let [a, b, c] = t.map(|v| mesh.verts[v]);
             assert!((b - a).cross(c - a).dot(a - center) > 0.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod decimation_tests {
+    use super::*;
+
+    fn grid() -> Mesh {
+        let mut mesh = Mesh::new("planar grid");
+        for y in 0..9 {
+            for x in 0..9 {
+                let i = mesh.verts.len();
+                mesh.verts.push(Vec3::new(x as f64, y as f64, 0.0));
+                if x > 0 && y > 0 {
+                    mesh.tris.push([i - 10, i - 9, i]);
+                    mesh.tris.push([i - 10, i, i - 1]);
+                }
+            }
+        }
+        mesh
+    }
+
+    #[test]
+    fn planar_grid_collapses_equal_cost_edges_in_stable_order() {
+        let mut reference = grid();
+        decimate_qem(&mut reference, 36);
+        assert!(reference.tris.len() <= 36);
+        for _ in 0..8 {
+            let mut mesh = grid();
+            decimate_qem(&mut mesh, 36);
+            assert_eq!(mesh.tris, reference.tris);
+            assert_eq!(mesh.verts, reference.verts);
         }
     }
 }
